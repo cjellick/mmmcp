@@ -184,7 +184,7 @@ func newFrontendServer(c *Composite, opts Options, implementation mcp.Implementa
 		SubscribeHandler:   c.subscribe,
 		UnsubscribeHandler: c.unsubscribe,
 	})
-	server.AddReceivingMiddleware(c.bindFrontendServer(server), c.forwardClientInfoMiddleware(), c.configMiddleware(), c.featureMiddleware(server))
+	server.AddReceivingMiddleware(tracingMiddleware(), c.bindFrontendServer(server), c.forwardClientInfoMiddleware(), c.configMiddleware(), c.featureMiddleware(server))
 	return server
 }
 

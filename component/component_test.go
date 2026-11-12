@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func TestWithoutValuesPreservesLifecycle(t *testing.T) {
@@ -49,6 +50,27 @@ func TestWithoutValuesPreservesForwardedValues(t *testing.T) {
 	}
 	if got := ClientInfoFromContext(ctx); got == nil || got.Name != "frontend" || got.Version != "1" {
 		t.Fatalf("client info = %+v, want frontend/1", got)
+	}
+}
+
+func TestWithoutValuesPreservesTraceSpan(t *testing.T) {
+	type key struct{}
+	spanContext := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1},
+		SpanID:     trace.SpanID{2},
+		TraceFlags: trace.FlagsSampled,
+	})
+	parent := trace.ContextWithSpanContext(context.WithValue(t.Context(), key{}, "private"), spanContext)
+
+	ctx := WithoutValues(parent)
+	if ctx.Value(key{}) != nil {
+		t.Fatal("private value was not suppressed")
+	}
+	if got := trace.SpanContextFromContext(ctx); !got.Equal(spanContext) {
+		t.Fatalf("span context = %v, want %v", got, spanContext)
+	}
+	if got := trace.SpanContextFromContext(WithoutValues(t.Context())); got.IsValid() {
+		t.Fatalf("span context = %v, want none", got)
 	}
 }
 

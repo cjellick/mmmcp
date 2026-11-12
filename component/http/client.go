@@ -18,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/obot-platform/mmmcp/component"
 	"github.com/obot-platform/mmmcp/config"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Factory creates isolated Streamable HTTP client sessions.
@@ -39,6 +40,13 @@ type runtime struct {
 	session *mcp.ClientSession
 }
 
+// operation identifies one MCP operation for tracing.
+type operation struct {
+	method string
+	name   string
+	uri    string
+}
+
 type headerTransport struct {
 	base               http.RoundTripper
 	headers            map[string]string
@@ -56,10 +64,15 @@ func NewFactory(opts FactoryOptions) *Factory {
 }
 
 // Discover connects to a component and exhausts the selected advertised feature lists.
-func (f *Factory) Discover(ctx context.Context, server config.Server) (*component.Features, error) {
+func (f *Factory) Discover(ctx context.Context, server config.Server) (features *component.Features, err error) {
 	ctx, cancel := withTimeout(ctx, server.Timeout)
 	defer cancel()
 	ctx = component.WithoutValues(ctx)
+	ctx, span := component.Tracer().Start(ctx, "discover "+server.Name,
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(component.AttrComponentName.String(server.Name)),
+	)
+	defer func() { component.EndSpan(span, nil, err) }()
 
 	session, err := f.connect(ctx, server, component.Callbacks{})
 	if err != nil {
@@ -68,7 +81,7 @@ func (f *Factory) Discover(ctx context.Context, server config.Server) (*componen
 
 	defer session.Close()
 
-	features := new(component.Features)
+	features = new(component.Features)
 	var capabilities *mcp.ServerCapabilities
 	if initialized := session.InitializeResult(); initialized != nil {
 		features.ProtocolVersion = initialized.ProtocolVersion
@@ -152,7 +165,7 @@ func (f *Factory) Discover(ctx context.Context, server config.Server) (*componen
 // CallTool creates a fresh component session, invokes one tool, and closes it.
 func (f *Factory) CallTool(ctx context.Context, server config.Server, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
 	params = downstreamCallToolParams(params)
-	return withSession(ctx, f, server, "call", func(ctx context.Context, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
+	return withSession(ctx, f, server, "call", operation{method: "tools/call", name: params.Name}, func(ctx context.Context, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
 		return session.CallTool(ctx, params)
 	})
 }
@@ -160,7 +173,7 @@ func (f *Factory) CallTool(ctx context.Context, server config.Server, params *mc
 // GetPrompt gets one component prompt in a fresh component session.
 func (f *Factory) GetPrompt(ctx context.Context, server config.Server, params *mcp.GetPromptParams) (*mcp.GetPromptResult, error) {
 	params = downstreamGetPromptParams(params)
-	return withSession(ctx, f, server, "prompt", func(ctx context.Context, session *mcp.ClientSession) (*mcp.GetPromptResult, error) {
+	return withSession(ctx, f, server, "prompt", operation{method: "prompts/get", name: params.Name}, func(ctx context.Context, session *mcp.ClientSession) (*mcp.GetPromptResult, error) {
 		return session.GetPrompt(ctx, params)
 	})
 }
@@ -168,14 +181,14 @@ func (f *Factory) GetPrompt(ctx context.Context, server config.Server, params *m
 // ReadResource reads one component resource in a fresh component session.
 func (f *Factory) ReadResource(ctx context.Context, server config.Server, params *mcp.ReadResourceParams) (*mcp.ReadResourceResult, error) {
 	params = downstreamReadResourceParams(params)
-	return withSession(ctx, f, server, "resource", func(ctx context.Context, session *mcp.ClientSession) (*mcp.ReadResourceResult, error) {
+	return withSession(ctx, f, server, "resource", operation{method: "resources/read", uri: params.URI}, func(ctx context.Context, session *mcp.ClientSession) (*mcp.ReadResourceResult, error) {
 		return session.ReadResource(ctx, params)
 	})
 }
 
 // Subscribe forwards a resource subscription in a fresh component session.
 func (f *Factory) Subscribe(ctx context.Context, server config.Server, params *mcp.SubscribeParams) error {
-	_, err := withSession(ctx, f, server, "subscribe", func(ctx context.Context, session *mcp.ClientSession) (struct{}, error) {
+	_, err := withSession(ctx, f, server, "subscribe", operation{method: "resources/subscribe", uri: params.URI}, func(ctx context.Context, session *mcp.ClientSession) (struct{}, error) {
 		return struct{}{}, session.Subscribe(ctx, params)
 	})
 	return err
@@ -183,7 +196,7 @@ func (f *Factory) Subscribe(ctx context.Context, server config.Server, params *m
 
 // Unsubscribe forwards a resource unsubscription in a fresh component session.
 func (f *Factory) Unsubscribe(ctx context.Context, server config.Server, params *mcp.UnsubscribeParams) error {
-	_, err := withSession(ctx, f, server, "unsubscribe", func(ctx context.Context, session *mcp.ClientSession) (struct{}, error) {
+	_, err := withSession(ctx, f, server, "unsubscribe", operation{method: "resources/unsubscribe", uri: params.URI}, func(ctx context.Context, session *mcp.ClientSession) (struct{}, error) {
 		return struct{}{}, session.Unsubscribe(ctx, params)
 	})
 	return err
@@ -201,18 +214,26 @@ func (f *Factory) OpenRuntime(ctx context.Context, server config.Server, opts co
 	return &runtime{server: server, session: session}, nil
 }
 
-func withSession[T any](ctx context.Context, f *Factory, server config.Server, operation string, call func(context.Context, *mcp.ClientSession) (T, error)) (T, error) {
-	var zero T
+func withSession[T any](ctx context.Context, f *Factory, server config.Server, operationName string, op operation, call func(context.Context, *mcp.ClientSession) (T, error)) (result T, err error) {
 	ctx, cancel := withTimeout(ctx, server.Timeout)
 	defer cancel()
 	ctx = component.WithoutValues(ctx)
+	ctx, span := component.StartComponentSpan(ctx, server, op.method, op.name, op.uri)
+	defer func() { component.EndSpan(span, spanResult(result), err) }()
 
 	session, err := f.connect(ctx, server, component.Callbacks{Component: server.Name})
 	if err != nil {
-		return zero, fmt.Errorf("component %q %s: %w", server.Name, operation, err)
+		return result, fmt.Errorf("component %q %s: %w", server.Name, operationName, err)
 	}
 	defer session.Close()
 	return call(ctx, session)
+}
+
+func spanResult(result any) mcp.Result {
+	if result, ok := result.(mcp.Result); ok {
+		return result
+	}
+	return nil
 }
 
 func paginate(componentName, method string, page func(string) (string, error)) error {
@@ -285,22 +306,28 @@ func (f *Factory) connectWithStandaloneSSE(ctx context.Context, server config.Se
 
 	return client.Connect(ctx, transport, nil)
 }
-func (r *runtime) CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+func (r *runtime) CallTool(ctx context.Context, params *mcp.CallToolParams) (result *mcp.CallToolResult, err error) {
 	ctx, cancel := withTimeout(ctx, r.server.Timeout)
 	defer cancel()
-	return r.session.CallTool(component.WithoutValues(ctx), downstreamCallToolParams(params))
+	ctx, span := component.StartComponentSpan(component.WithoutValues(ctx), r.server, "tools/call", params.Name, "")
+	defer func() { component.EndSpan(span, result, err) }()
+	return r.session.CallTool(ctx, downstreamCallToolParams(params))
 }
 
-func (r *runtime) GetPrompt(ctx context.Context, params *mcp.GetPromptParams) (*mcp.GetPromptResult, error) {
+func (r *runtime) GetPrompt(ctx context.Context, params *mcp.GetPromptParams) (result *mcp.GetPromptResult, err error) {
 	ctx, cancel := withTimeout(ctx, r.server.Timeout)
 	defer cancel()
-	return r.session.GetPrompt(component.WithoutValues(ctx), downstreamGetPromptParams(params))
+	ctx, span := component.StartComponentSpan(component.WithoutValues(ctx), r.server, "prompts/get", params.Name, "")
+	defer func() { component.EndSpan(span, result, err) }()
+	return r.session.GetPrompt(ctx, downstreamGetPromptParams(params))
 }
 
-func (r *runtime) ReadResource(ctx context.Context, params *mcp.ReadResourceParams) (*mcp.ReadResourceResult, error) {
+func (r *runtime) ReadResource(ctx context.Context, params *mcp.ReadResourceParams) (result *mcp.ReadResourceResult, err error) {
 	ctx, cancel := withTimeout(ctx, r.server.Timeout)
 	defer cancel()
-	return r.session.ReadResource(component.WithoutValues(ctx), downstreamReadResourceParams(params))
+	ctx, span := component.StartComponentSpan(component.WithoutValues(ctx), r.server, "resources/read", "", params.URI)
+	defer func() { component.EndSpan(span, result, err) }()
+	return r.session.ReadResource(ctx, downstreamReadResourceParams(params))
 }
 
 func (r *runtime) Subscribe(ctx context.Context, params *mcp.SubscribeParams) error {

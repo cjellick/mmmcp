@@ -10,6 +10,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/obot-platform/mmmcp/config"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -112,8 +113,14 @@ type Factory interface {
 
 // WithoutValues preserves cancellation and deadlines while preventing private
 // values owned by an upstream SDK session from leaking into a downstream one.
+// The active OpenTelemetry span is carried over so that downstream component
+// calls stay in the frontend request's trace.
 func WithoutValues(ctx context.Context) context.Context {
-	return valueSuppressingContext{Context: ctx}
+	suppressed := context.Context(valueSuppressingContext{Context: ctx})
+	if span := trace.SpanFromContext(ctx); span.SpanContext().IsValid() {
+		suppressed = trace.ContextWithSpan(suppressed, span)
+	}
+	return suppressed
 }
 
 // ContextWithRequestHeaders attaches an immutable snapshot of the headers from
